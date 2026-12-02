@@ -78,7 +78,10 @@ Measured from `foxhound-20261201-144617.log` (`Series S`, DLSS `performance`, `V
 | Run 0 | Stock 0.8.2 + FSR 3 (`Auto`) | ~5,234+ / 5,234 | ~15.8 | 96–98% | 62.6–63.7 | 31.8–34.8 | 32,539 | Sharp (baseline) |
 | Run 1 | `phase0-probe` (`ACCOUNTING` + `INPLACE_PROBE`) | **5,494 / 5,206** (+288 over) | 11.6–12.5 (21–24) | 94–96% | 77.4–80.8 | 45.5–52.4 | 59,516 | Sharp (Jason's shirt & face 100%) |
 | Run 2 | `phase1-sharp-6gb` (**REGRESSION — root cause found!**) | **6,171 / 5,175** (+996 over) | 5.9 (13–17) | 99% | 169.5 | 112.4–112.7 | N/A | **Blurry shirt + black deck planks** |
-| Run 3 | `phase1b-vram-clean` (`HELD_LEVELS` ON + 384 MB buffers + `TEXTURE_KEEP=0`) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| Run 3 | `phase1b-vram-clean` (`card_buffers=384` — **REGRESSION**) | **5,232 / 5,166** (+66 over) | 5.2 (10–14) | 98–99% | 184.6–188.7 | 94.6–111.6 | 40,831 | Sharp (no black planks), 18 ms CPU snapshots |
+| Run 4 | `phase1c-inplace1` (`VICTORY_INPLACE=1`, 942 MB buffers) | **5,732 / 5,234** (+498 driving) | 10.0–12+ (17 driving / smooth indoors) | 92–97% | 98.3 (`19.1` CPU prep!) | 65.3–72.7 | 50,393 | **Sharp** (`356 MB` zero-copy, 0 host errors) |
+| Run 5 | `phase2-patch1-vram` (**Rust Patch #1**: `HELD_LEVELS` + `LEVELS_ON_DEMAND`) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| Run 6 | `phase2-unified-sections` (**Rust Patch #1 + #2**: `SEC_COMMIT` + `INPLACE_SECTIONS`) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
 
 ### Key Empirical Findings So Far
 

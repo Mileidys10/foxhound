@@ -10,7 +10,7 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1b-vram-clean', 'phase1b-inplace1', 'phase1c-inplace1', 'stock-fsr3')]
+    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1b-vram-clean', 'phase1b-inplace1', 'phase1c-inplace1', 'phase2-patch1-vram', 'phase2-unified-sections', 'phase2-unified-full', 'stock-fsr3')]
     [string]$Profile = 'phase0-probe',
     [string]$VictoryExe = '',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')]
@@ -171,6 +171,31 @@ switch ($Profile) {
         # HELD_LEVELS ON for sharp clothing, and specular estimate off to fix indoor blue glare)
         $settings.VICTORY_INPLACE          = '1'
         $settings.VICTORY_AMBIENT_SPECULAR = '0'
+    }
+    'phase2-patch1-vram' {
+        # Compiled fork Patch #1: HELD_LEVELS + LEVELS_ON_DEMAND (>= 4 MiB) working together
+        # with safe room_lately() fallback (zero black tiles, sharp clothing) + Stage 1 zero-copy
+        $settings.VICTORY_LEVELS_ON_DEMAND = '1'
+        $settings.VICTORY_LEVELS_MIN_KB    = '4096'
+        $settings.VICTORY_INPLACE          = '1'
+    }
+    'phase2-unified-sections' {
+        # Compiled fork Patch #1 + Patch #2 (Stage 1 + SEC_COMMIT page pool zero-copy sections)
+        $settings.VICTORY_LEVELS_ON_DEMAND = '1'
+        $settings.VICTORY_LEVELS_MIN_KB    = '4096'
+        $settings.VICTORY_XMEM_COMMIT      = '1'
+        $settings.VICTORY_INPLACE          = '1'
+        $settings.VICTORY_INPLACE_SECTIONS = '1'
+    }
+    'phase2-unified-full' {
+        # Compiled fork Patch #1 + Patch #2 (Stage 2: private + section title buffers zero-copy;
+        # VICTORY_LATE_WAIT=0 required by inplace.rs for Stage 2 safety)
+        $settings.VICTORY_LEVELS_ON_DEMAND = '1'
+        $settings.VICTORY_LEVELS_MIN_KB    = '4096'
+        $settings.VICTORY_XMEM_COMMIT      = '1'
+        $settings.VICTORY_INPLACE          = '2'
+        $settings.VICTORY_INPLACE_SECTIONS = '1'
+        $settings.VICTORY_LATE_WAIT        = '0'
     }
 }
 

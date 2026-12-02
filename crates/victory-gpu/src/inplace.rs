@@ -97,6 +97,29 @@ fn most() -> u64 {
     *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
 }
 
+/// `VICTORY_INPLACE_SECTIONS=1`: allow [`place_for`] to place zero-copy
+/// buffers over contiguous views of `SEC_COMMIT` physical-page sections via
+/// `OpenExistingHeapFromFileMapping` (off unless set; pair with
+/// `VICTORY_XMEM_COMMIT=1` on Windows).
+fn sections_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_SECTIONS").is_some_and(|v| v == "1"))
+}
+
+struct SectionHeap(ID3D12Heap);
+
+// SAFETY: COM AddRef/Release and D3D12 CreatePlacedResource on a live heap
+// are thread-safe across worker threads.
+unsafe impl Send for SectionHeap {}
+
+/// Opened `ID3D12Heap` per `SEC_COMMIT` section handle (`None`: open failed
+/// once, so do not retry on every buffer).
+static SECTION_HEAPS: std::sync::Mutex<BTreeMap<usize, Option<SectionHeap>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Placed buffers backed by committed sections since the start (count, bytes).
+static SECTION_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// In place now: windows and their bytes, title buffers and their bytes;
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
@@ -130,6 +153,54 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     Ok(Placed { buffer, heap, gpu, bias: start - at })
 }
 
+/// Returns the cached `ID3D12Heap` for a `SEC_COMMIT` section handle, opening
+/// it once via `OpenExistingHeapFromFileMapping` without holding the cache
+/// lock across the D3D12 call.
+fn section_heap(device: &ID3D12Device, section: usize) -> Result<ID3D12Heap, Option<windows::core::Error>> {
+    {
+        let cache = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&section) {
+            return match entry {
+                Some(h) => Ok(h.0.clone()),
+                None => Err(None),
+            };
+        }
+    }
+    match open(device, From::Section(section)) {
+        Ok(heap) => {
+            let mut cache = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = cache.entry(section).or_insert_with(|| Some(SectionHeap(heap.clone())));
+            Ok(kept.as_ref().map_or(heap, |h| h.0.clone()))
+        }
+        Err(e) => {
+            SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).entry(section).or_insert(None);
+            Err(Some(e))
+        }
+    }
+}
+
+/// Places a zero-copy buffer over `[offset, offset + len)` inside a
+/// `SEC_COMMIT` section of `section_bytes` bytes.
+pub(crate) fn place_section(
+    device: &ID3D12Device,
+    section: usize,
+    offset: u64,
+    len: u64,
+    section_bytes: u64,
+) -> Result<Placed, Option<windows::core::Error>> {
+    let aligned_off = offset & !(K64 as u64 - 1);
+    let bias = offset - aligned_off;
+    let bytes = (bias + len.max(1)).next_multiple_of(K64 as u64);
+    if !aligned_off.checked_add(bytes).is_some_and(|end| end <= section_bytes) {
+        return Err(None);
+    }
+    let heap = section_heap(device, section)?;
+    let buffer = place(device, &heap, aligned_off, bytes).map_err(Some)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
+    Ok(Placed { buffer, heap, gpu, bias })
+}
+
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
@@ -137,21 +208,40 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
-        STATS[4].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
+    let (res, from_section) = match cover(start as usize, len as usize) {
+        Cover::None => (place_part(&host.device, start, len), false),
+        Cover::Run(section, offset) if sections_enabled() => {
+            let committed_bytes = {
+                let v = views();
+                v.sections.iter().find(|&&(h, _, c)| h == section && c).map(|&(_, b, _)| b)
+            };
+            match committed_bytes {
+                Some(section_bytes) => (place_section(&host.device, section, offset, len, section_bytes), true),
+                None => {
+                    STATS[4].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            }
+        }
+        _ => {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
+    match res {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
             STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+            if from_section {
+                SECTION_STATS[0].fetch_add(1, Ordering::Relaxed);
+                SECTION_STATS[1].fetch_add(len, Ordering::Relaxed);
+            }
             Some(placed)
         }
         Err(None) => {
@@ -160,7 +250,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         }
         Err(Some(e)) => {
             if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
+                tracing::warn!(start = format_args!("{start:#x}"), len, from_section, error = %e, "title memory not opened in place: a copy instead");
             }
             None
         }
@@ -207,13 +297,16 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let (sec_n, sec_bytes) = (SECTION_STATS[0].load(Ordering::Relaxed), SECTION_STATS[1].load(Ordering::Relaxed));
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
+        "title memory in place: {} windows {} MB, {} title buffers {} MB ({} from sections {} MB since start; no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
          {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
+        sec_n,
+        sec_bytes >> 20,
         s[4],
         s[5],
         s[6],
@@ -311,6 +404,7 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -322,8 +416,10 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&section);
     let whole = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -1520,6 +1616,49 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// `place_section` opens a `SEC_COMMIT` section via `OpenExistingHeapFromFileMapping`
+    /// and places a 64 KiB-aligned zero-copy buffer readable and writable by GPU and CPU.
+    #[test]
+    fn place_section_reads_and_writes_committed_section() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else {
+            return;
+        };
+        let total = 6 * K64 as u64;
+        // SAFETY: self-contained section and view owned by this test.
+        unsafe {
+            let handle = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                total as u32,
+                std::ptr::null(),
+            );
+            assert!(!handle.is_null());
+            let view = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, total as usize).Value as *mut u8;
+            assert!(!view.is_null());
+            let (offset, len) = (K64 as u64 + 0x420, 2 * K64 as u64 + 17);
+            let placed = place_section(&device, handle as usize, offset, len, total)
+                .unwrap_or_else(|e| panic!("place_section failed: {e:?}"));
+            assert_eq!(placed.bias, 0x420);
+            assert_eq!(placed.gpu, placed.buffer.GetGPUVirtualAddress() + 0x420);
+            assert_eq!(placed.buffer.GetDesc().Width, 3 * K64 as u64);
+            let mut rig = Rig::new(&device).unwrap();
+            fill(view.add(offset as usize), len as usize, 13);
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(same(view.add(offset as usize), &got), "GPU reads committed section bytes");
+            rig.store(&placed.buffer, placed.bias + 32, &[0x5a; 64]).unwrap();
+            assert!(same(view.add(offset as usize + 32), &[0x5a; 64]), "GPU writes land in section view");
+            // Out-of-bounds offset rejected before calling D3D12.
+            assert!(matches!(place_section(&device, handle as usize, total - 16, 64, total), Err(None)));
+            drop(placed);
+            title_memory_section_gone(handle as usize);
+            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
+            windows_sys::Win32::Foundation::CloseHandle(handle);
         }
     }
 }

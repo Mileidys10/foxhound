@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -46,6 +46,24 @@ pub(crate) fn on_wine() -> bool {
     });
     *WINE
 }
+
+/// Whether physical page sections are created with `SEC_COMMIT` instead of
+/// `SEC_RESERVE`: always on Wine, or on Windows when `VICTORY_XMEM_COMMIT=1`
+/// so D3D12 can open them directly via `OpenExistingHeapFromFileMapping`.
+fn commit_sections() -> bool {
+    static COMMIT: LazyLock<bool> = LazyLock::new(|| {
+        let env = std::env::var_os("VICTORY_XMEM_COMMIT").is_some_and(|v| v == "1");
+        let on = on_wine() || env;
+        if env && !on_wine() {
+            tracing::info!("xmem physical page sections use SEC_COMMIT (VICTORY_XMEM_COMMIT=1)");
+        }
+        on
+    });
+    *COMMIT
+}
+
+/// Set if any `SEC_COMMIT` section fell back to `SEC_RESERVE` (e.g. tight commit limit).
+static SECTION_COMMIT_FELL_BACK: AtomicBool = AtomicBool::new(false);
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
@@ -694,21 +712,40 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
+    let want_commit = commit_sections();
     // SAFETY: plain section creation.
-    let handle = unsafe {
+    let mut committed = want_commit;
+    let mut handle = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
             // Under Wine a committed section is a sparse file, free until
             // touched, and committing a reserved one page by page costs a
             // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            // far: commit it whole there (or on Windows with VICTORY_XMEM_COMMIT=1).
+            PAGE_READWRITE | if want_commit { SEC_COMMIT } else { SEC_RESERVE },
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
         )
     };
+    if handle.is_null() && want_commit && !on_wine() {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(n, %error, "XMemAllocatePhysicalPages SEC_COMMIT failed; falling back to SEC_RESERVE");
+        committed = false;
+        SECTION_COMMIT_FELL_BACK.store(true, Ordering::Relaxed);
+        // SAFETY: plain section creation fallback.
+        handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -719,11 +756,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
+        committed,
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    // For the GPU side's in-place census and zero-copy section heaps: only a
+    // committed section can be opened as a host heap.
+    victory_gpu::title_memory_section(handle as usize, size as u64, committed);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -2024,8 +2062,8 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
 
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
+    if commit_sections() && !SECTION_COMMIT_FELL_BACK.load(Ordering::Relaxed) {
+        return true; // sections are committed whole
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
