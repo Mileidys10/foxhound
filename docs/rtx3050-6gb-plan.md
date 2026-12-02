@@ -1,0 +1,80 @@
+# 6 GB VRAM Optimization Plan (RTX 3050 6 GB + Ryzen 5 5600GT + 32 GB RAM)
+
+This document tracks the engineering roadmap, VRAM budget calculations, and A/B benchmark results for tuning `foxhound` on 6 GB VRAM NVIDIA GPUs while preserving full visual sharpness on characters and clothing.
+
+## Target & Non-Negotiable Constraints
+
+1. **Performance goal:** Steady 30 FPS base (~33.3 ms frame time) with smooth 60 FPS visual output via AMD FSR 3 Frame Generation (2x), minimizing VRAM mapping stalls.
+2. **Visual quality rule:** Character faces, skin, and clothing must remain as sharp as `Texture loading: Auto` (no blurry stuck mipmaps or missing meshes).
+3. **Safety & reversibility:** All work happens on branch `rtx3050-6gb-tuning`. Never commit game files, derived caches, or third-party SDK DLLs (`docs/asset-policy.md`).
+
+## Baseline Hardware & VRAM Budget Audit
+
+Measured on the target test rig:
+- **CPU:** AMD Ryzen 5 5600GT (6 cores / 12 threads)
+- **RAM:** 32 GB DDR4-3200 + 16–32 GB Windows page file
+- **GPU:** NVIDIA GeForce RTX 3050 6 GB (`6144 MiB` FB, Resizable BAR active: `8192 MiB` BAR1)
+- **WDDM Local VRAM Budget:** `5,234 MB`
+
+### Current VRAM Allocation (`Series S` + DLSS Performance + FSR 3 2x)
+
+| Component | Source Reference | Budget / Reservation |
+| :--- | :--- | :--- |
+| Texture queue cap (`room_line`) | `crates/victory-gpu/src/resource.rs` (`90%`) | `4,710 MB` (`VICTORY_ROOM_REAL` hard stop: `4,978 MB`) |
+| Render targets (`targets_room_kept`) | `crates/victory-gpu/src/resource.rs` | `1,536 MB` reserved (~`1,325 MB` steady state) |
+| Card buffer copies (`default_card_limits_mb`) | `crates/victory-gpu/src/shadow.rs` (`18%`) | `942 MB` reserved (`card_buffers_max_mb`) |
+| DLSS + FSR 3 + Swapchain + driver overhead | Streamline / FidelityFX | ~`500–700 MB` |
+| **Net VRAM left for textures** | `4710 - 1325 - 942 - ~600` | **~`1,840 MB`** |
+
+### Baseline Run (Run 0 — Stock `foxhound` 0.8.2 + FSR 3 2x)
+
+Measured from `foxhound-20261201-144617.log` (`Series S`, DLSS `performance`, `VICTORY_FSR_FRAMEGEN=1`, `VICTORY_LEVELS_ON_DEMAND=0`):
+- **Submitting thread:** `62.6 – 63.7 ms/frame` (~15.8 FPS base)
+- **Waiting for GPU (`waiting for flights`):** `31.8 – 34.8 ms/frame` (GPU `96% – 98%` busy)
+- **CPU prep work (excluding GPU wait):** `~29 – 31 ms/frame` (`asking write watch`: `7.1–7.4 ms`, `refreshes`: `7.5–7.6 ms`, `lists' steps`: `12.9–13.5 ms`)
+- **VRAM pressure:** `374,000+` *"card has no room for new ones"* events; `58,800` `WAIT_RESIDENT` waits totaling `32,539 ms` (longest `67.4 ms`).
+
+## Root Causes Identified in Source Code
+
+1. **Unmapped mipmap waste (`VICTORY_LEVELS_ON_DEMAND=0`):**
+   `crates/victory-gpu/src/tiles.rs` notes that committed textures allocate VRAM for mip levels whose title memory is not even mapped yet (2.2–3.0 GB wasted across ~1,600 textures), pushing active textures into PC RAM (`L0` via `VICTORY_TEXTURES_IN_PC`) and stalling the RTX 3050 over PCIe.
+2. **Blurry clothing under `VICTORY_LEVELS_ON_DEMAND=1`:**
+   - Default `VICTORY_LEVELS_MIN_KB` is `1024` (1 MB), pulling medium-sized character/clothing textures into reserved tile allocation.
+   - `tiles.rs` currently uses a shortcut (line 41): tiles of released mip levels are **not reclaimed** until the entire host texture is evicted, exhausting 64 MiB tile heaps on 6 GB cards.
+3. **Oversized card-buffer reservation on 6 GB:**
+   `shadow.rs` reserves 18% (`942 MB`) for card buffer copies (`VICTORY_CARD_BUFFERS_MB`), starving the texture pool on 6 GB budgets.
+4. **Experimental Zero-Copy / Unified-style memory (`crates/victory-gpu/src/inplace.rs`):**
+   Already present as `VICTORY_INPLACE` (`OpenExistingHeapFromAddress1` / `OpenExistingHeapFromFileMapping`) for private `XMemVirtualAlloc` memory (not tiled textures). Must be validated safely on the target driver using `VICTORY_INPLACE_PROBE=1` before enabling Stage 1.
+
+## Phased Execution Plan
+
+### Phase 0 — Diagnostic Baseline (No Rust changes yet)
+- Run `scripts/bench-6gb.ps1 -Profile phase0-probe` with `VICTORY_CARD_ACCOUNTING=1` and `VICTORY_INPLACE_PROBE=1`.
+- Record: exact MB breakdown of unmapped mipmaps vs active textures, actual `CARD_BYTES` usage, and whether the RTX 3050 driver supports `OpenExistingHeapFromAddress1` cleanly.
+
+### Phase 1 — Existing Knobs A/B Testing (Zero Quality Loss Hypothesis)
+- Run `scripts/bench-6gb.ps1 -Profile phase1-sharp-6gb`:
+  - `VICTORY_CARD_BUFFERS_MB=512` (frees ~430 MB from buffer reservation; adjusted based on Phase 0 `CARD_BYTES`)
+  - `VICTORY_LEVELS_ON_DEMAND=1` + `VICTORY_LEVELS_MIN_KB=4096` (keeps all textures under 4 MB — including most clothing/face textures — fully committed and sharp while cutting unmapped mipmap waste on huge >=4 MB textures)
+  - `VICTORY_EXACT_POOL_MB=128`
+- Compare logs and visual sharpness (Jason's floral shirt & faces) against Run 0.
+
+### Phase 2 — Rust Optimizations for 6 GB VRAM (`crates/victory-gpu`)
+1. **6 GB-aware budget scaling (`shadow.rs` / `resource.rs`):** Scale `default_card_limits_mb` and texture eviction thresholds specifically when `local_vram_budget <= 6 GiB`.
+2. **Tile reclamation for `tiles.rs`:** Implement safe unmapping/reclamation of tile runs for mip levels the title no longer holds (resolving the `tiles.rs:41` shortcut) after flight retirement so 64 MiB tile heaps do not fill permanently.
+3. **High-priority protection for small/medium textures:** Ensure `let_go_idle` (`resource.rs`) evicts large idle world textures before character/clothing textures under 6 GB pressure.
+
+### Phase 3 — CPU & In-Place Memory (`inplace.rs` + Submission Thread)
+- If Phase 0 confirms `VICTORY_INPLACE_PROBE=1` passes cleanly on the RTX 3050 driver, benchmark `VICTORY_INPLACE=1` (Stage 1: private memory windows outside buffers).
+- Profile the remaining CPU submission cost on the 6-core Ryzen 5 5600GT using `--profile diag` if frame time remains above 33.3 ms.
+
+### Phase 4 — Final A/B Comparison & Documentation
+- Document all before/after metrics below and open clean commits on `Mileidys10/foxhound`.
+
+## Benchmark Log
+
+| Run | Profile / Commit | GPU Busy | Sub Thread (ms) | GPU Wait (ms) | `WAIT_RESIDENT` (ms) | `no room` count | Visual Sharpness |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| Run 0 | Stock 0.8.2 + FSR 3 (`Auto`) | 96–98% | 62.6–63.7 | 31.8–34.8 | 32,539 | 374,000+ | Sharp (baseline) |
+| Run 1 | Phase 0 Probe (`ACCOUNTING` + `INPLACE_PROBE`) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| Run 2 | Phase 1 Sharp-6GB Switches | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
