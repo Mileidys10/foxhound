@@ -1341,9 +1341,11 @@ struct Hosted {
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    // Keep held-level cropping active for non-tiled textures even when
+    // `VICTORY_LEVELS_ON_DEMAND=1` is enabled (otherwise textures below
+    // `VICTORY_LEVELS_MIN_KB` allocate full unmapped mip chains and overflow
+    // 6 GB cards). Tiled textures themselves keep `base = 0` in `hosted()`.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0"))
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1758,7 +1760,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        // Only create a reserved tiled texture while VRAM actually has room and
+        // we are not in the PC-RAM fallback path; otherwise `tiles::give` hands
+        // out 0 MB of tiles and the surface renders pitch black.
+        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && !IN_PC.get() && room_lately() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1782,9 +1787,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
+        // pick by index among them. Tiled textures describe all levels (`base = 0`).
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
