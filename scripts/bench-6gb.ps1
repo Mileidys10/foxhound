@@ -10,7 +10,7 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1b-vram-clean', 'phase1b-inplace1', 'stock-fsr3')]
+    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1b-vram-clean', 'phase1b-inplace1', 'phase1c-inplace1', 'stock-fsr3')]
     [string]$Profile = 'phase0-probe',
     [string]$VictoryExe = '',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')]
@@ -165,6 +165,12 @@ switch ($Profile) {
         $settings.VICTORY_EXACT_POOL_MB   = '128'
         $settings.VICTORY_TEXTURE_KEEP    = '0'
         $settings.VICTORY_INPLACE         = '1'
+    }
+    'phase1c-inplace1' {
+        # Clean Stage 1 zero-copy test (no accounting overhead, default 942 MB card buffers,
+        # HELD_LEVELS ON for sharp clothing, and specular estimate off to fix indoor blue glare)
+        $settings.VICTORY_INPLACE          = '1'
+        $settings.VICTORY_AMBIENT_SPECULAR = '0'
     }
 }
 
