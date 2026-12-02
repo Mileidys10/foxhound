@@ -73,8 +73,20 @@ Measured from `foxhound-20261201-144617.log` (`Series S`, DLSS `performance`, `V
 
 ## Benchmark Log
 
-| Run | Profile / Commit | GPU Busy | Sub Thread (ms) | GPU Wait (ms) | `WAIT_RESIDENT` (ms) | `no room` count | Visual Sharpness |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| Run 0 | Stock 0.8.2 + FSR 3 (`Auto`) | 96–98% | 62.6–63.7 | 31.8–34.8 | 32,539 | 374,000+ | Sharp (baseline) |
-| Run 1 | Phase 0 Probe (`ACCOUNTING` + `INPLACE_PROBE`) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Run 2 | Phase 1 Sharp-6GB Switches | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| Run | Profile / Commit | VRAM Used / Budget | Base FPS (Overlay FSR3) | GPU Busy | Sub Thread (ms) | GPU Wait (ms) | `WAIT_RESIDENT` (ms) | Visual Sharpness |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Run 0 | Stock 0.8.2 + FSR 3 (`Auto`) | ~5,234+ / 5,234 | ~15.8 | 96–98% | 62.6–63.7 | 31.8–34.8 | 32,539 | Sharp (baseline) |
+| Run 1 | `phase0-probe` (`ACCOUNTING` + `INPLACE_PROBE`) | **5,494 / 5,206** (+288 over) | 11.6–12.5 (21–24) | 94–96% | 77.4–80.8 | 45.5–52.4 | 59,516 | Sharp (Jason's shirt & face 100%) |
+| Run 2 | `phase1-sharp-6gb` (**REGRESSION — root cause found!**) | **6,171 / 5,175** (+996 over) | 5.9 (13–17) | 99% | 169.5 | 112.4–112.7 | N/A | **Blurry shirt + black deck planks** |
+| Run 3 | `phase1b-vram-clean` (`HELD_LEVELS` ON + 384 MB buffers + `TEXTURE_KEEP=0`) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+
+### Key Empirical Findings So Far
+
+1. **`VICTORY_INPLACE_PROBE=1` PASSED 100% on RTX 3050 6 GB (driver 616.92, Win 11):**
+   - `ID3D12Device13`: `true`, `OpenExistingHeapFromAddress1`: `ok` (GPU read `true`, GPU→CPU write `true`).
+   - `OpenExistingHeapFromFileMapping` on committed sections: `ok` (views may unmap/reprotect freely).
+   - Buffer census: `3,416` buffers (`740 MB`): `236 MB` private committed (`3,287` buffers, eligible for Stage 1/2), `219 MB` contiguous section views (`117` buffers), `284 MB` scattered.
+2. **Critical bug / interaction discovered in Run 2 (`crates/victory-gpu/src/resource.rs:1345`):**
+   - `held_only()` checks `VICTORY_HELD_LEVELS != "0" && !crate::tiles::wanted()`.
+   - Enabling `VICTORY_LEVELS_ON_DEMAND=1` with `VICTORY_LEVELS_MIN_KB=4096` **disabled `VICTORY_HELD_LEVELS` globally**, causing `< 4 MiB` textures to allocate full unmapped mip chains (`2,791 MB` → `7,253 MB` alive, `4,244 MB` unmapped, `5,274 MB` spilled to PC RAM) while all 70 tiled textures got `0 MB` of tiles (`167 uploads left without memory` → black deck planks).
+   - **Action:** Keep `VICTORY_LEVELS_ON_DEMAND=0` (so `VICTORY_HELD_LEVELS` stays active and saves ~66 GB of allocations!) while freeing ~620 MB from `card_buffers` (`942` → `384 MB`) + `exact_pool` (`256` → `128 MB`) and tightening eviction (`VICTORY_TEXTURE_KEEP=0`). In Phase 2 (Rust), we can also decouple `held_only()` from `tiles::wanted()` AND add targeted eviction/budget tuning for 6 GB cards.

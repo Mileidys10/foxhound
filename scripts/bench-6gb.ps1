@@ -10,7 +10,7 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1-inplace1', 'stock-fsr3')]
+    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1b-vram-clean', 'phase1b-inplace1', 'stock-fsr3')]
     [string]$Profile = 'phase0-probe',
     [string]$VictoryExe = '',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')]
@@ -139,21 +139,31 @@ switch ($Profile) {
         $settings.VICTORY_INPLACE_PROBE   = '1'
     }
     'phase1-sharp-6gb' {
-        # Phase 1: protect textures < 4 MiB (clothing/faces), trim unmapped mipmaps on >= 4 MiB textures,
-        # and free ~430 MB from card buffer reservation.
+        # DEPRECATED (kept for reproducibility): LEVELS_ON_DEMAND=1 disables VICTORY_HELD_LEVELS in resource.rs:1345,
+        # exploding <4 MiB textures from 2.7 GB to 7.2 GB and starving tiled textures to 0 MB.
         $settings.VICTORY_CARD_ACCOUNTING = '1'
         $settings.VICTORY_CARD_BUFFERS_MB = '512'
         $settings.VICTORY_EXACT_POOL_MB   = '128'
         $settings.VICTORY_LEVELS_ON_DEMAND = '1'
         $settings.VICTORY_LEVELS_MIN_KB   = '4096'
     }
-    'phase1-inplace1' {
-        # Phase 1 + Stage 1 zero-copy for private memory windows (only run after phase0-probe passes)
+    'phase1b-vram-clean' {
+        # Keep LEVELS_ON_DEMAND=0 so VICTORY_HELD_LEVELS stays ON (100% sharp clothing/faces),
+        # while reclaiming ~620 MB from card buffers + exact pool and tightening idle VRAM eviction
+        # so usage stays strictly under WDDM's 5,206 MB budget.
         $settings.VICTORY_CARD_ACCOUNTING = '1'
-        $settings.VICTORY_CARD_BUFFERS_MB = '512'
+        $settings.VICTORY_LEVELS_ON_DEMAND = '0'
+        $settings.VICTORY_CARD_BUFFERS_MB = '384'
         $settings.VICTORY_EXACT_POOL_MB   = '128'
-        $settings.VICTORY_LEVELS_ON_DEMAND = '1'
-        $settings.VICTORY_LEVELS_MIN_KB   = '4096'
+        $settings.VICTORY_TEXTURE_KEEP    = '0'
+    }
+    'phase1b-inplace1' {
+        # phase1b-vram-clean + Stage 1 zero-copy for private memory windows (validated by phase0-probe)
+        $settings.VICTORY_CARD_ACCOUNTING = '1'
+        $settings.VICTORY_LEVELS_ON_DEMAND = '0'
+        $settings.VICTORY_CARD_BUFFERS_MB = '384'
+        $settings.VICTORY_EXACT_POOL_MB   = '128'
+        $settings.VICTORY_TEXTURE_KEEP    = '0'
         $settings.VICTORY_INPLACE         = '1'
     }
 }
