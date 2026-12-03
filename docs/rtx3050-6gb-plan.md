@@ -80,8 +80,10 @@ Measured from `foxhound-20261201-144617.log` (`Series S`, DLSS `performance`, `V
 | Run 2 | `phase1-sharp-6gb` (**REGRESSION — root cause found!**) | **6,171 / 5,175** (+996 over) | 5.9 (13–17) | 99% | 169.5 | 112.4–112.7 | N/A | **Blurry shirt + black deck planks** |
 | Run 3 | `phase1b-vram-clean` (`card_buffers=384` — **REGRESSION**) | **5,232 / 5,166** (+66 over) | 5.2 (10–14) | 98–99% | 184.6–188.7 | 94.6–111.6 | 40,831 | Sharp (no black planks), 18 ms CPU snapshots |
 | Run 4 | `phase1c-inplace1` (`VICTORY_INPLACE=1`, 942 MB buffers) | **5,732 / 5,234** (+498 driving) | 10.0–12+ (17 driving / smooth indoors) | 92–97% | 98.3 (`19.1` CPU prep!) | 65.3–72.7 | 50,393 | **Sharp** (`356 MB` zero-copy, 0 host errors) |
-| Run 5 | `phase2-patch1-vram` (**Rust Patch #1**: `HELD_LEVELS` + `LEVELS_ON_DEMAND`) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
-| Run 6 | `phase2-unified-sections` (**Rust Patch #1 + #2**: `SEC_COMMIT` + `INPLACE_SECTIONS`) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| Run 5 | `phase2-patch1-vram` (**Rust Patch #1**: `HELD_LEVELS` + `LEVELS_ON_DEMAND`) | **5,634 / 5,217** (+417 over) | 6.5 (FSR 3) | 92–96% | 120–153 (`35.4` CPU) | 83–107 | 16,796 (max `38.8 ms`) | Sharp (`HELD_LEVELS` active) |
+| Run 6 | `phase2-unified-sections` (**Rust Patch #1 + #2**: `SEC_COMMIT` + `INPLACE_SECTIONS`) | **5,442 / 5,234** (+208 over) | 7.5 (FSR 3; ~20 basketball) | 94–95% | 124–139 (`33.4` CPU) | 84–99 | 13,058 | Sharp after pipeline warm-up (`88 MB` sections zero-copy) |
+| Run 7 | `phase2-unified-full` (`VICTORY_INPLACE=2` + `LATE_WAIT=0`) | **4,895 / 5,234** (**UNDER!**) | ~8 (sync flush stall) | 59–61% | 50–55 (`LATE_WAIT=0` stall) | 117–122 (sync) | **1,728** (max `12.3 ms`) | Sharp; synchronous flush bottlenecks GPU |
+| Run 8 | `phase2-unified-sections -NoFsrFrameGen` (**KEY FINDING**) | **4,575 / 5,234 (`room = TRUE`)** | **14.4 base** (2x base vs Run 6!) | 95–96% | **64–66 (`16.2` CPU)** | **43.4–48.0** | **11,178** | **Sharp & responsive** (`48 MB` sections + `388 MB` private zero-copy) |
 
 ### Key Empirical Findings So Far
 
