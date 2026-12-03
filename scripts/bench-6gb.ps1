@@ -10,12 +10,13 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1b-vram-clean', 'phase1b-inplace1', 'phase1c-inplace1', 'phase2-patch1-vram', 'phase2-unified-sections', 'phase2-unified-full', 'stock-fsr3')]
+    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1b-vram-clean', 'phase1b-inplace1', 'phase1c-inplace1', 'phase2-patch1-vram', 'phase2-unified-sections', 'phase2-unified-full', 'phase3-30fps-target', 'stock-fsr3')]
     [string]$Profile = 'phase0-probe',
     [string]$VictoryExe = '',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')]
     [string]$Dlss = 'performance',
     [switch]$NoFsrFrameGen,
+    [switch]$NoPrepare,
     [string]$StreamlineDir = '',
     [string]$FidelityFxDir = '',
     [hashtable]$More = @{}
@@ -197,6 +198,22 @@ switch ($Profile) {
         $settings.VICTORY_INPLACE_SECTIONS = '1'
         $settings.VICTORY_LATE_WAIT        = '0'
     }
+    'phase3-30fps-target' {
+        # Compiled fork Patch #1 + #2 + #3 (16 MiB packed texture pool, water light pass cut -15 ms GPU,
+        # no FSR 3 FG to preserve ~500 MB VRAM headroom, pipeline pre-warming, and AVX2 build)
+        $settings.VICTORY_LEVELS_ON_DEMAND = '1'
+        $settings.VICTORY_LEVELS_MIN_KB    = '4096'
+        $settings.VICTORY_XMEM_COMMIT      = '1'
+        $settings.VICTORY_INPLACE          = '1'
+        $settings.VICTORY_INPLACE_SECTIONS = '1'
+        $settings.VICTORY_TEXTURE_BLOCK_MB = '16'
+        $settings.VICTORY_POOL_PACK        = '1'
+        $settings.VICTORY_TEXSPK_PASS_MS   = '16'
+        $settings.VICTORY_AMBIENT_SPECULAR = '0'
+        $settings.VICTORY_LEAVE_OUT        = '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
+        $settings.Remove('VICTORY_FSR_FRAMEGEN')
+        $settings.Remove('VICTORY_FIDELITYFX_DIR')
+    }
 }
 
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
@@ -208,6 +225,29 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'
 New-Item -ItemType Directory -Force $logs | Out-Null
+
+if (-not $NoPrepare) {
+    $env:VICTORY_HOST_WAVE = '32'
+    Push-Location $repo
+    try {
+        $exeInfo = Get-Item $VictoryExe
+        $shaderSwitchKeys = 'VICTORY_EARLY_DEPTH', 'VICTORY_WAVE_WIDE', 'VICTORY_HOST_FLOAT'
+        $shaderSwitches = ($shaderSwitchKeys | Sort-Object | ForEach-Object { "$_=$($settings[$_])" }) -join ' '
+        $stamp = "$($exeInfo.Length) $($exeInfo.LastWriteTimeUtc.Ticks) $env:VICTORY_HOST_WAVE $shaderSwitches"
+        $stampFile = Join-Path $env:LOCALAPPDATA 'victory\prepared-bench6gb.txt'
+        if ((Get-Content $stampFile -Raw -ErrorAction SilentlyContinue) -ne $stamp) {
+            Write-Host 'Translating the title''s shaders (once per build: uses CPU)...' -ForegroundColor Cyan
+            & $VictoryExe shaders (Split-Path -Parent $Exe) 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ shaders in the cache') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 3
+            if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($stampFile, $stamp) }
+        }
+        Write-Host 'Pre-warming known pipelines (prevents missing interior walls)...' -ForegroundColor Cyan
+        & $VictoryExe warm 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ of \d+') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 2
+    } finally {
+        Pop-Location
+        Remove-Item Env:VICTORY_HOST_WAVE -ErrorAction SilentlyContinue
+    }
+}
+
 $log = Join-Path $logs ("bench6gb-$Profile-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
 
 Write-Host "=== foxhound 6GB Benchmark ($Profile) ===" -ForegroundColor Cyan

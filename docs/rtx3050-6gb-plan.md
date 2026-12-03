@@ -64,9 +64,11 @@ Measured from `foxhound-20261201-144617.log` (`Series S`, DLSS `performance`, `V
 2. **Tile reclamation for `tiles.rs`:** Implement safe unmapping/reclamation of tile runs for mip levels the title no longer holds (resolving the `tiles.rs:41` shortcut) after flight retirement so 64 MiB tile heaps do not fill permanently.
 3. **High-priority protection for small/medium textures:** Ensure `let_go_idle` (`resource.rs`) evicts large idle world textures before character/clothing textures under 6 GB pressure.
 
-### Phase 3 — CPU & In-Place Memory (`inplace.rs` + Submission Thread)
-- If Phase 0 confirms `VICTORY_INPLACE_PROBE=1` passes cleanly on the RTX 3050 driver, benchmark `VICTORY_INPLACE=1` (Stage 1: private memory windows outside buffers).
-- Profile the remaining CPU submission cost on the 6-core Ryzen 5 5600GT using `--profile diag` if frame time remains above 33.3 ms.
+### Phase 3 — 6 GB Texture Pool Compaction, Water Pass Cut, Pre-Warming & AVX2
+Run 8 (`bench6gb-phase2-unified-sections-20261202-205651.log`) achieved `room = TRUE` (`4,575 MB` vs `4,710 MB`) and nearly doubled base FPS (`14.4 FPS`), while uncovering three remaining bottlenecks:
+1. **956 MB trapped in fragmented 64 MiB pool blocks (`crates/victory-gpu/src/pool.rs`):** `VICTORY_ROOM_REAL` checked raw committed bytes (`5222 + 256 > 5234`), blocking `17,374` bindless textures (neon-green cars/boats). Switching `<= 8 GiB` cards to `16 MiB` blocks, fullest-first packing (`VICTORY_POOL_PACK=1`), and `1` spare block under pressure lets blocks drain and return to D3D12.
+2. **~15 ms/frame GPU cost from tiled water-light shaders (`launcher/Launcher.cs:603`):** Adding `5dc3b25986622949,6f225b641c5b0708` to `VICTORY_LEAVE_OUT` saves ~15 ms GPU time in water-heavy scenes without affecting character or clothing sharpness.
+3. **Cold interiors & un-tuned CPU codegen:** `scripts/bench-6gb.ps1` now runs `victory.exe shaders` + `victory.exe warm` ahead of launch (eliminating `dropped without a host pipeline` missing walls) and sets `VICTORY_TEXSPK_PASS_MS=16`; `victory.exe` is built with `-C target-cpu=x86-64-v3` (AVX2/FMA/BMI2 for Ryzen 5 5600GT).
 
 ### Phase 4 — Final A/B Comparison & Documentation
 - Document all before/after metrics below and open clean commits on `Mileidys10/foxhound`.
@@ -84,6 +86,7 @@ Measured from `foxhound-20261201-144617.log` (`Series S`, DLSS `performance`, `V
 | Run 6 | `phase2-unified-sections` (**Rust Patch #1 + #2**: `SEC_COMMIT` + `INPLACE_SECTIONS`) | **5,442 / 5,234** (+208 over) | 7.5 (FSR 3; ~20 basketball) | 94–95% | 124–139 (`33.4` CPU) | 84–99 | 13,058 | Sharp after pipeline warm-up (`88 MB` sections zero-copy) |
 | Run 7 | `phase2-unified-full` (`VICTORY_INPLACE=2` + `LATE_WAIT=0`) | **4,895 / 5,234** (**UNDER!**) | ~8 (sync flush stall) | 59–61% | 50–55 (`LATE_WAIT=0` stall) | 117–122 (sync) | **1,728** (max `12.3 ms`) | Sharp; synchronous flush bottlenecks GPU |
 | Run 8 | `phase2-unified-sections -NoFsrFrameGen` (**KEY FINDING**) | **4,575 / 5,234 (`room = TRUE`)** | **14.4 base** (2x base vs Run 6!) | 95–96% | **64–66 (`16.2` CPU)** | **43.4–48.0** | **11,178** | **Sharp & responsive** (`48 MB` sections + `388 MB` private zero-copy) |
+| Run 9 | `phase3-30fps-target` (**Patch #1+#2+#3 + water fast + warm + AVX2**) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
 
 ### Key Empirical Findings So Far
 

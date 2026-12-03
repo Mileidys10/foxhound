@@ -30,8 +30,39 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// card's memory take [`texture_block`] instead.
 const BLOCK: u64 = 64 << 20;
 
+/// Queries the local VRAM budget reported by the host adapter, if initialized.
+fn local_vram_budget() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        crate::host::host()
+            .and_then(|h| h.video_memory())
+            .map(|[budget, ..]| budget)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Default card texture pool block size: 16 MiB on `<= 8 GiB` VRAM budgets so
+/// blocks drain and return to D3D12 faster instead of trapping hundreds of MiB
+/// of fragmentation; 64 MiB on larger cards.
+fn default_texture_block_bytes(budget: Option<u64>) -> u64 {
+    if budget.is_some_and(|b| b <= 8 << 30) {
+        16 << 20
+    } else {
+        BLOCK
+    }
+}
+
+/// Default fullest-first packing policy: enabled on `<= 8 GiB` VRAM budgets so
+/// emptier blocks drain whole instead of staying pinned by scattered allocations.
+fn default_pack(budget: Option<u64>) -> bool {
+    budget.is_some_and(|b| b <= 8 << 30)
+}
+
 /// Bytes of a texture block in the card's memory: `VICTORY_TEXTURE_BLOCK_MB`
-/// (a power of two from 8 to 256; 64, [`BLOCK`], unless given).
+/// (a power of two from 8 to 256; 16 on `<= 8 GiB` cards, else 64, unless given).
 ///
 /// A block goes back to the card only when no texture is left in it. In 20
 /// minutes of play (2026-11-28, RTX 4070 SUPER, budget 11,013 MB) 1.1 to 1.9
@@ -41,20 +72,26 @@ const BLOCK: u64 = 64 << 20;
 fn texture_block() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_BLOCK_MB")
+        let size = std::env::var("VICTORY_TEXTURE_BLOCK_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|mb| mb.is_power_of_two() && (8..=256).contains(mb))
-            .map_or(BLOCK, |mb| mb << 20)
+            .map_or_else(|| default_texture_block_bytes(local_vram_budget()), |mb| mb << 20);
+        tracing::info!(block_mb = size >> 20, "card texture pool block size");
+        size
     })
 }
 
 /// Whether a piece is cut from the fullest block it fits in, not the first
-/// (`VICTORY_POOL_PACK=1`; off unless asked for): the emptiest blocks are
-/// left to drain, so that they go back whole ([`texture_block`]'s reason).
+/// (`VICTORY_POOL_PACK=1`/`0`; enabled by default on `<= 8 GiB` cards): the
+/// emptiest blocks are left to drain, so that they go back whole ([`texture_block`]'s reason).
 fn pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_PACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_POOL_PACK").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default_pack(local_vram_budget()),
+    })
 }
 /// Bytes of a PC-memory texture block; smaller so commit pressure does not
 /// block pooling or force individual committed allocations.
@@ -107,6 +144,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        // Real <=8 GiB adapters (ignore tiny synthetic test budgets like 100 bytes).
+        Some([budget, ..]) if ((1 << 30)..=(8 << 30)).contains(&budget) => 1,
         _ => SPARE,
     }
 }
@@ -1244,5 +1283,16 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn small_vram_budgets_use_compact_packed_blocks() {
+        assert_eq!(default_texture_block_bytes(Some(5234 << 20)), 16 << 20);
+        assert_eq!(default_texture_block_bytes(Some(11013 << 20)), 64 << 20);
+        assert_eq!(default_texture_block_bytes(None), 64 << 20);
+        assert!(default_pack(Some(5234 << 20)));
+        assert!(!default_pack(Some(11013 << 20)));
+        assert_eq!(spares(Some([5234 << 20, 5000 << 20, 0, 0]), true), 1);
+        assert_eq!(spares(Some([11013 << 20, 10500 << 20, 0, 0]), true), SPARE);
     }
 }
