@@ -1930,7 +1930,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // bench (RTX 4070 SUPER, 12 GB) frame times stayed as they were.
             if credited && used + REAL_MARGIN > budget {
                 let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
-                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                let on = room_real_on();
                 if n == 1 || n.is_multiple_of(20_000) {
                     tracing::info!(
                         times = n,
@@ -1948,6 +1948,49 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             credited
         }
         None => filled < WITHOUT_BUDGET,
+    }
+}
+
+/// Whether `VICTORY_ROOM_REAL` is enabled (`1` by default; `=0` disables).
+#[cfg(windows)]
+fn room_real_on() -> bool {
+    crate::toggled!("VICTORY_ROOM_REAL")
+}
+
+/// Computes `(idle_ms, most_bytes)` for [`let_go_idle`] without letting
+/// fragmented free holes inside texture pool blocks mask real WDDM VRAM
+/// pressure. When `room_real` is active and `raw_used` nears `budget -
+/// REAL_MARGIN`, eviction runs against `budget - REAL_MARGIN` even if
+/// `credited` (`raw_used - texture_room + kept`) still sits below `line`.
+#[cfg(windows)]
+fn sweep_plan(budget: u64, raw_used: u64, texture_room: u64, kept: u64, line: u64, room_real: bool) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    let credited = raw_used.saturating_sub(texture_room) + kept;
+    let credited_plan = crate::host::vram_keep_below(budget, credited, line);
+    if !room_real || budget <= REAL_MARGIN {
+        return credited_plan;
+    }
+    let real_plan = crate::host::vram_keep_below(budget, raw_used, budget - REAL_MARGIN);
+    if real_plan.0 < KEPT_MS && credited_plan.0 < KEPT_MS {
+        (credited_plan.0.min(real_plan.0), credited_plan.1.max(real_plan.1))
+    } else if real_plan.0 < KEPT_MS {
+        real_plan
+    } else {
+        credited_plan
+    }
+}
+
+/// Computes the byte budget [`back_to_card`] may promote from PC memory back
+/// into card memory, pausing promotions while `room_real` sees raw card usage
+/// at or above `budget - REAL_MARGIN` to avoid host-to-PC thrash loops.
+#[cfg(windows)]
+fn promotion_room(budget: u64, raw_used: u64, texture_room: u64, kept: u64, line: u64, room_real: bool) -> u64 {
+    let credited = raw_used.saturating_sub(texture_room) + kept;
+    let room = back_room(line, credited);
+    if room_real {
+        room.min(budget.saturating_sub(REAL_MARGIN).saturating_sub(raw_used))
+    } else {
+        room
     }
 }
 
@@ -2402,12 +2445,14 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
-        }
+        Some([budget, used, ..]) if keep => sweep_plan(
+            budget,
+            used,
+            crate::pool::texture_room(),
+            crate::shadow::card_room_kept() + targets_room_kept(),
+            room_line(budget),
+            room_real_on(),
+        ),
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
@@ -2538,8 +2583,14 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     if budget == 0 {
         return;
     }
-    let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
-    let room = back_room(room_line(budget), used);
+    let room = promotion_room(
+        budget,
+        used,
+        crate::pool::texture_room(),
+        crate::shadow::card_room_kept() + targets_room_kept(),
+        room_line(budget),
+        room_real_on(),
+    );
     if room == 0 {
         return;
     }
@@ -5380,6 +5431,44 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(back_room(line, line + MIB), 0);
         // Less than the cap left: only what is left.
         assert_eq!(back_room(line, line - 32 * MIB), 32 * MIB);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sweep_plan_breaks_room_real_deadlock_when_blocks_are_fragmented() {
+        const MIB: u64 = 1 << 20;
+        let budget = 5_234 * MIB;
+        let raw_used = 5_216 * MIB;
+        let texture_room = 645 * MIB;
+        let kept = 31 * MIB;
+        let line = line_for(budget);
+
+        // Without room_real awareness, credited usage appears safely under the line and skips eviction.
+        assert_eq!(sweep_plan(budget, raw_used, texture_room, kept, line, false), (600_000, u64::MAX));
+
+        // With room_real enabled, raw_used >= budget - REAL_MARGIN triggers active eviction.
+        let (idle_ms, most) = sweep_plan(budget, raw_used, texture_room, kept, line, true);
+        assert_eq!(idle_ms, 5_000);
+        assert!(most > 400 * MIB, "expected aggressive eviction budget, got {} MiB", most >> 20);
+
+        // Past the budget itself, idle timeout tightens to 1,500 ms.
+        assert_eq!(sweep_plan(budget, 5_240 * MIB, texture_room, kept, line, true).0, 1_500);
+
+        // Large card with plenty of headroom stays in low-churn keep mode.
+        let big = 11_013 * MIB;
+        assert_eq!(sweep_plan(big, 9_000 * MIB, 500 * MIB, 0, line_for(big), true), (600_000, u64::MAX));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn promotion_room_pauses_when_room_real_blocks_new_textures() {
+        const MIB: u64 = 1 << 20;
+        let budget = 5_234 * MIB;
+        let line = line_for(budget);
+
+        assert_eq!(promotion_room(budget, 5_216 * MIB, 645 * MIB, 31 * MIB, line, true), 0);
+        assert_eq!(promotion_room(budget, 5_216 * MIB, 645 * MIB, 31 * MIB, line, false), 64 * MIB);
+        assert_eq!(promotion_room(budget, 4_700 * MIB, 200 * MIB, 31 * MIB, line, true), 64 * MIB);
     }
 
     /// The room kept for render targets goes once the world's targets are

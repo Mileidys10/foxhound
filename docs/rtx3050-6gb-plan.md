@@ -70,8 +70,12 @@ Run 8 (`bench6gb-phase2-unified-sections-20261202-205651.log`) achieved `room = 
 2. **~15 ms/frame GPU cost from tiled water-light shaders (`launcher/Launcher.cs:603`):** Adding `5dc3b25986622949,6f225b641c5b0708` to `VICTORY_LEAVE_OUT` saves ~15 ms GPU time in water-heavy scenes without affecting character or clothing sharpness.
 3. **Cold interiors & un-tuned CPU codegen:** `scripts/bench-6gb.ps1` now runs `victory.exe shaders` + `victory.exe warm` ahead of launch (eliminating `dropped without a host pipeline` missing walls) and sets `VICTORY_TEXSPK_PASS_MS=16`; `victory.exe` is built with `-C target-cpu=x86-64-v3` (AVX2/FMA/BMI2 for Ryzen 5 5600GT).
 
-### Phase 4 — Final A/B Comparison & Documentation
-- Document all before/after metrics below and open clean commits on `Mileidys10/foxhound`.
+### Phase 4 — Evictor Deadlock Fix & Final A/B Validation (`crates/victory-gpu/src/resource.rs`)
+Run 9 (`bench6gb-phase3-30fps-target-20261203-123230.log`, 40-min session) proved that Patch #1+#2+#3 eliminated the parking-lot neon-green textures, loaded interiors cleanly after pre-warming, reduced pool fragmentation (`956 MB` → `629–645 MB` across `119 × 16 MiB` blocks), saved `412 MB` via `tiles` (`40` alive), and ran `380 MB` (`81` windows) + `164 MB` (`38` sections) zero-copy with `0` errors (`avg 11.4 FPS`, `p50 12.2`, `p90 15.2`, `max 17.3`, GPU `30.8–85.9 ms` avg `50.5 ms`), while uncovering two exact bugs fixed in **Rust Patch #4**:
+1. **`let_go_idle()` vs `VICTORY_ROOM_REAL` deadlock (`crates/victory-gpu/src/resource.rs`):** `let_go_idle()` subtracted `pool::texture_room()` (`645 MB` fragmented holes) so `credited` (`4,602 MB`) sat below `room_line(5,234) - 2%` (`4,616 MB`), causing `vram_keep_below` to return `600_000 ms` (zero evictions). Meanwhile `VICTORY_ROOM_REAL` checked raw `used` (`5,216 + 256 > 5,234`) and refused every new texture (`204,000` refusals, `18,300` waiting textures, `10,229` hole misses). Added `sweep_plan()` (triggers eviction against `budget - REAL_MARGIN` when `room_real` sees raw pressure) and `promotion_room()` (pauses `back_to_card()` promotions while `VICTORY_ROOM_REAL` blocks card allocations).
+2. **Indoor sky-miss snow (`VICTORY_AMBIENT_SPECULAR=0`):** Disabling `VICTORY_AMBIENT_SPECULAR` exposed unoccluded sky cube-map radiance on indoor reflection miss rays. Restored `VICTORY_AMBIENT_SPECULAR=1` in the new Phase 4 profiles (`phase4-vram-unblocked` and `phase4-30fps-smooth`).
+
+- Validate Patch #1–#4 with `phase4-vram-unblocked` (clean base) and `phase4-30fps-smooth` (with FSR 3 2x) and keep clean commits on `Mileidys10/foxhound`.
 
 ## Benchmark Log
 
@@ -86,7 +90,9 @@ Run 8 (`bench6gb-phase2-unified-sections-20261202-205651.log`) achieved `room = 
 | Run 6 | `phase2-unified-sections` (**Rust Patch #1 + #2**: `SEC_COMMIT` + `INPLACE_SECTIONS`) | **5,442 / 5,234** (+208 over) | 7.5 (FSR 3; ~20 basketball) | 94–95% | 124–139 (`33.4` CPU) | 84–99 | 13,058 | Sharp after pipeline warm-up (`88 MB` sections zero-copy) |
 | Run 7 | `phase2-unified-full` (`VICTORY_INPLACE=2` + `LATE_WAIT=0`) | **4,895 / 5,234** (**UNDER!**) | ~8 (sync flush stall) | 59–61% | 50–55 (`LATE_WAIT=0` stall) | 117–122 (sync) | **1,728** (max `12.3 ms`) | Sharp; synchronous flush bottlenecks GPU |
 | Run 8 | `phase2-unified-sections -NoFsrFrameGen` (**KEY FINDING**) | **4,575 / 5,234 (`room = TRUE`)** | **14.4 base** (2x base vs Run 6!) | 95–96% | **64–66 (`16.2` CPU)** | **43.4–48.0** | **11,178** | **Sharp & responsive** (`48 MB` sections + `388 MB` private zero-copy) |
-| Run 9 | `phase3-30fps-target` (**Patch #1+#2+#3 + water fast + warm + AVX2**) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| Run 9 | `phase3-30fps-target` (**Patch #1+#2+#3 + water fast + warm + AVX2**, 40-min) | **5,216 raw / 5,234** (`4,602` credited; `629–645 MB` free in `16 MiB` blocks) | **11.4 avg / 12.2 p50 / 15.2 p90** (`17.3` max) | 87–99% | `30.9` prep avg (CPU ~57–62%) | `30.8–85.9` (`50.5` avg) | `41,433` (max `55.2 ms`) | Sharp outdoors & store (`412 MB` saved in `tiles`, `544 MB` zero-copy); later house dark from `ROOM_REAL` deadlock + indoor snow (`AMBIENT_SPECULAR=0`) |
+| Run 10 | `phase4-vram-unblocked` (**Patch #1–#4**, `AMBIENT_SPECULAR=1`) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| Run 11 | `phase4-30fps-smooth` (**Patch #1–#4 + FSR 3 2x**) | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
 
 ### Key Empirical Findings So Far
 

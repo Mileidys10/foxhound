@@ -10,10 +10,10 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1b-vram-clean', 'phase1b-inplace1', 'phase1c-inplace1', 'phase2-patch1-vram', 'phase2-unified-sections', 'phase2-unified-full', 'phase3-30fps-target', 'stock-fsr3')]
+    [ValidateSet('phase0-probe', 'phase1-sharp-6gb', 'phase1b-vram-clean', 'phase1b-inplace1', 'phase1c-inplace1', 'phase2-patch1-vram', 'phase2-unified-sections', 'phase2-unified-full', 'phase3-30fps-target', 'phase4-vram-unblocked', 'phase4-30fps-smooth', 'stock-fsr3')]
     [string]$Profile = 'phase0-probe',
     [string]$VictoryExe = '',
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')]
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')]
     [string]$Dlss = 'performance',
     [switch]$NoFsrFrameGen,
     [switch]$NoPrepare,
@@ -124,6 +124,8 @@ if ($Dlss -ne 'off' -and $StreamlineDir) {
 if (-not $NoFsrFrameGen -and $FidelityFxDir) {
     $settings.VICTORY_FSR_FRAMEGEN = '1'
     $settings.VICTORY_FIDELITYFX_DIR = $FidelityFxDir
+    $settings.VICTORY_FG_RECT = 'auto'
+    $settings.VICTORY_FG_BARS_CLEAR = '1'
 }
 $controlsFile = Join-Path $env:LOCALAPPDATA 'foxhound\controls.txt'
 if (Test-Path -LiteralPath $controlsFile) {
@@ -213,6 +215,40 @@ switch ($Profile) {
         $settings.VICTORY_LEAVE_OUT        = '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
         $settings.Remove('VICTORY_FSR_FRAMEGEN')
         $settings.Remove('VICTORY_FIDELITYFX_DIR')
+        $settings.Remove('VICTORY_FG_RECT')
+        $settings.Remove('VICTORY_FG_BARS_CLEAR')
+    }
+    'phase4-vram-unblocked' {
+        # Compiled fork Patch #1..#4: breaks let_go_idle vs VICTORY_ROOM_REAL deadlock on fragmented
+        # 16 MiB pools, restores VICTORY_AMBIENT_SPECULAR=1 to eliminate indoor sky-miss snow, and
+        # keeps FSR 3 FG disabled for clean base-FPS / VRAM validation.
+        $settings.VICTORY_LEVELS_ON_DEMAND = '1'
+        $settings.VICTORY_LEVELS_MIN_KB    = '4096'
+        $settings.VICTORY_XMEM_COMMIT      = '1'
+        $settings.VICTORY_INPLACE          = '1'
+        $settings.VICTORY_INPLACE_SECTIONS = '1'
+        $settings.VICTORY_TEXTURE_BLOCK_MB = '16'
+        $settings.VICTORY_POOL_PACK        = '1'
+        $settings.VICTORY_TEXSPK_PASS_MS   = '16'
+        $settings.VICTORY_AMBIENT_SPECULAR = '1'
+        $settings.VICTORY_LEAVE_OUT        = '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
+        $settings.Remove('VICTORY_FSR_FRAMEGEN')
+        $settings.Remove('VICTORY_FIDELITYFX_DIR')
+        $settings.Remove('VICTORY_FG_RECT')
+        $settings.Remove('VICTORY_FG_BARS_CLEAR')
+    }
+    'phase4-30fps-smooth' {
+        # Phase 4 Patch #1..#4 + FSR 3 Frame Generation (pass -FidelityFxDir to enable 2x smoothing).
+        $settings.VICTORY_LEVELS_ON_DEMAND = '1'
+        $settings.VICTORY_LEVELS_MIN_KB    = '4096'
+        $settings.VICTORY_XMEM_COMMIT      = '1'
+        $settings.VICTORY_INPLACE          = '1'
+        $settings.VICTORY_INPLACE_SECTIONS = '1'
+        $settings.VICTORY_TEXTURE_BLOCK_MB = '16'
+        $settings.VICTORY_POOL_PACK        = '1'
+        $settings.VICTORY_TEXSPK_PASS_MS   = '16'
+        $settings.VICTORY_AMBIENT_SPECULAR = '1'
+        $settings.VICTORY_LEAVE_OUT        = '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
     }
 }
 
